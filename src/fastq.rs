@@ -124,12 +124,15 @@ impl<R: Read> FastqReader<R> {
 
                 State::Sequence => {
                     if buf[0] == b'+' {
+                        // Skip the '+' line. If it continues past this buffer,
+                        // Plus skips the rest of it.
                         if let Some(newline_pos) = memchr(b'\n', buf) {
                             self.pending_consume = newline_pos + 1;
+                            self.state = State::Quality;
                         } else {
                             self.pending_consume = buf_len;
+                            self.state = State::Plus;
                         }
-                        self.state = State::Plus;
                         continue;
                     }
 
@@ -156,17 +159,14 @@ impl<R: Read> FastqReader<R> {
                 }
 
                 State::Plus => {
-                    if buf[0] == b'\n' {
-                        self.pending_consume = 1;
+                    // Rest of a '+' line that didn't fit in the previous buffer
+                    // (e.g. "+SRR001.1 length=150"). Skip to its end.
+                    if let Some(newline_pos) = memchr(b'\n', buf) {
+                        self.pending_consume = newline_pos + 1;
                         self.state = State::Quality;
-                        continue;
+                    } else {
+                        self.pending_consume = buf_len;
                     }
-                    if buf[0] == b'\r' {
-                        self.pending_consume = if buf_len > 1 && buf[1] == b'\n' { 2 } else { 1 };
-                        self.state = State::Quality;
-                        continue;
-                    }
-                    self.state = State::Quality;
                     continue;
                 }
 
@@ -278,5 +278,65 @@ mod tests {
         assert_eq!(&id, b"read1");
         assert_eq!(&seq, b"ACGTACGT");
         assert_eq!(&qual, b"IIIIIIII");
+    }
+
+    /// (id, seq, qual) of one record, reassembled from chunks.
+    type Record = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+    fn read_records<R: Read>(mut reader: FastqReader<R>) -> Result<Vec<Record>, String> {
+        let mut records: Vec<Record> = vec![Default::default()];
+        while let Some(event) = reader.next_event() {
+            match event.map_err(|e| e.to_string())? {
+                Event::NextRecord => records.push(Default::default()),
+                Event::IdChunk(chunk) => records.last_mut().unwrap().0.extend_from_slice(chunk),
+                Event::SeqChunk(chunk) => records.last_mut().unwrap().1.extend_from_slice(chunk),
+                Event::QualChunk(chunk) => records.last_mut().unwrap().2.extend_from_slice(chunk),
+            }
+        }
+        Ok(records)
+    }
+
+    #[test]
+    fn test_plus_line_with_id_any_buffer_size() {
+        // The '+' line repeats the read name (SRA / older Illumina style), and the
+        // quality lines start with '+' and '@', which are valid Phred characters.
+        let data = b"@r1 desc\nACGT\n+r1 desc\nI@+I\n@r2\nTTGCA\n+r2\n+@II@\n";
+        let expected: Vec<Record> = vec![
+            (b"r1 desc".to_vec(), b"ACGT".to_vec(), b"I@+I".to_vec()),
+            (b"r2".to_vec(), b"TTGCA".to_vec(), b"+@II@".to_vec()),
+        ];
+
+        // Every buffer size, so the '+' line gets split at every possible position.
+        for capacity in 1..=data.len() {
+            let reader = FastqReader::with_capacity(capacity, Cursor::new(&data[..]));
+            assert_eq!(
+                read_records(reader),
+                Ok(expected.clone()),
+                "capacity {capacity}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_plus_line_with_id_default_buffer() {
+        // A long read sized so that its '+' line starts 3 bytes before the end of
+        // the first default-size buffer fill, followed by a short read.
+        let seq_len = DEFAULT_BUFFER_SIZE - "@long read\n".len() - "\n".len() - 3;
+        let seq = vec![b'A'; seq_len];
+        let qual = vec![b'I'; seq_len];
+        let mut data = Vec::new();
+        data.extend_from_slice(b"@long read\n");
+        data.extend_from_slice(&seq);
+        data.extend_from_slice(b"\n+long read\n");
+        data.extend_from_slice(&qual);
+        data.extend_from_slice(b"\n@short\nACGT\n+short\nIIII\n");
+        let expected: Vec<Record> = vec![
+            (b"long read".to_vec(), seq, qual),
+            (b"short".to_vec(), b"ACGT".to_vec(), b"IIII".to_vec()),
+        ];
+
+        let records = read_records(FastqReader::new(Cursor::new(&data[..])))
+            .expect("valid FASTQ should parse");
+        assert!(records == expected, "records differ from the input");
     }
 }
