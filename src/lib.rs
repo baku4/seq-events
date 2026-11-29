@@ -2,9 +2,10 @@
 
 mod error;
 mod event;
+mod line;
+
 mod fasta;
 mod fastq;
-mod line;
 
 pub use error::ReaderError;
 pub use event::Event;

@@ -6,7 +6,7 @@ use memchr::memchr;
 /// If `buf` has no newline, the line runs to the end of `buf`. A `\r` at the
 /// very end is left out, since it starts a Windows line ending.
 #[inline(always)]
-pub(crate) fn line_end(buf: &[u8]) -> (usize, usize) {
+pub fn line_end(buf: &[u8]) -> (usize, usize) {
     match memchr(b'\n', buf) {
         Some(newline_pos) => {
             let len = if newline_pos > 0 && buf[newline_pos - 1] == b'\r' {
