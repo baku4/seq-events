@@ -1,9 +1,10 @@
 use std::io::{BufRead, BufReader, Read};
 
-use memchr::{memchr, memchr3};
+use memchr::memchr;
 
 use crate::error::ReaderError;
 use crate::event::Event;
+use crate::line::line_end;
 
 const DEFAULT_BUFFER_SIZE: usize = 128 * 1024;
 
@@ -118,30 +119,20 @@ impl<R: Read> FastaReader<R> {
                 }
 
                 State::Sequence => {
-                    let first_byte = buf[0];
-
-                    if first_byte == b'\n' {
-                        self.pending_consume = 1;
-                        continue;
-                    }
-                    if first_byte == b'\r' {
-                        self.pending_consume = if buf_len > 1 && buf[1] == b'\n' { 2 } else { 1 };
-                        continue;
-                    }
-                    if first_byte == b'>' {
+                    if buf[0] == b'>' {
                         self.state = State::Id;
                         self.pending_consume = 1;
                         return Some(Ok(Event::NextRecord));
                     }
 
-                    let chunk_end = memchr3(b'\n', b'\r', b'>', buf).unwrap_or(buf_len);
-                    if chunk_end == 0 {
-                        self.pending_consume = 1;
-                        continue;
+                    // Emit the line and consume its line ending in the same step
+                    let (len, consume) = line_end(buf);
+                    self.pending_consume = consume;
+                    if len == 0 {
+                        continue; // empty line
                     }
 
-                    self.pending_consume = chunk_end;
-                    let slice = unsafe { std::slice::from_raw_parts(buf_ptr, chunk_end) };
+                    let slice = unsafe { std::slice::from_raw_parts(buf_ptr, len) };
                     return Some(Ok(Event::SeqChunk(slice)));
                 }
             }
@@ -235,6 +226,38 @@ mod tests {
 
             assert_eq!(&id, b"seq1", "capacity {capacity}");
             assert_eq!(&seq, b"ACGTTGCA", "capacity {capacity}");
+        }
+    }
+
+    #[test]
+    fn test_multiple_records_any_buffer_size() {
+        // Windows line endings, with an empty line between the records
+        let data = b">seq1\r\nACGT\r\nTG\r\n\r\n>seq2\r\nCCA\r\n";
+
+        // Every buffer size, so lines and line endings are split at every position
+        for capacity in 1..=data.len() {
+            let mut reader = FastaReader::with_capacity(capacity, Cursor::new(&data[..]));
+
+            // Record boundaries are marked with |
+            let mut ids = Vec::new();
+            let mut seqs = Vec::new();
+
+            loop {
+                match reader.next_event() {
+                    Some(Ok(Event::NextRecord)) => {
+                        ids.push(b'|');
+                        seqs.push(b'|');
+                    }
+                    Some(Ok(Event::IdChunk(chunk))) => ids.extend_from_slice(chunk),
+                    Some(Ok(Event::SeqChunk(chunk))) => seqs.extend_from_slice(chunk),
+                    Some(Ok(_)) => panic!("Unexpected event at capacity {capacity}"),
+                    Some(Err(e)) => panic!("Error at capacity {capacity}: {e}"),
+                    None => break,
+                }
+            }
+
+            assert_eq!(&ids, b"seq1|seq2", "capacity {capacity}");
+            assert_eq!(&seqs, b"ACGTTG|CCA", "capacity {capacity}");
         }
     }
 }

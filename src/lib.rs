@@ -2,6 +2,8 @@
 
 mod error;
 mod event;
+mod line;
+
 mod fasta;
 mod fastq;
 

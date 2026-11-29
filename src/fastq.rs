@@ -1,9 +1,10 @@
 use std::io::{BufRead, BufReader, Read};
 
-use memchr::{memchr, memchr2, memchr3};
+use memchr::memchr;
 
 use crate::error::ReaderError;
 use crate::event::Event;
+use crate::line::line_end;
 
 const DEFAULT_BUFFER_SIZE: usize = 128 * 1024;
 
@@ -145,25 +146,15 @@ impl<R: Read> FastqReader<R> {
                         continue;
                     }
 
-                    if buf[0] == b'\n' {
-                        self.pending_consume = 1;
-                        continue;
-                    }
-                    if buf[0] == b'\r' {
-                        self.pending_consume = if buf_len > 1 && buf[1] == b'\n' { 2 } else { 1 };
-                        continue;
+                    // Emit the line and consume its line ending in the same step
+                    let (len, consume) = line_end(buf);
+                    self.pending_consume = consume;
+                    if len == 0 {
+                        continue; // empty line
                     }
 
-                    let chunk_end = memchr3(b'\n', b'\r', b'+', buf).unwrap_or(buf_len);
-
-                    if chunk_end == 0 {
-                        self.pending_consume = 1;
-                        continue;
-                    }
-
-                    self.pending_consume = chunk_end;
-                    self.seq_len += chunk_end;
-                    let slice = unsafe { std::slice::from_raw_parts(buf_ptr, chunk_end) };
+                    self.seq_len += len;
+                    let slice = unsafe { std::slice::from_raw_parts(buf_ptr, len) };
                     return Some(Ok(Event::SeqChunk(slice)));
                 }
 
@@ -179,15 +170,6 @@ impl<R: Read> FastqReader<R> {
                 }
 
                 State::Quality => {
-                    if buf[0] == b'\n' {
-                        self.pending_consume = 1;
-                        continue;
-                    }
-                    if buf[0] == b'\r' {
-                        self.pending_consume = if buf_len > 1 && buf[1] == b'\n' { 2 } else { 1 };
-                        continue;
-                    }
-
                     let remaining = self.seq_len.saturating_sub(self.qual_len);
 
                     if remaining == 0 {
@@ -195,20 +177,21 @@ impl<R: Read> FastqReader<R> {
                         continue;
                     }
 
-                    let newline_pos = memchr2(b'\n', b'\r', buf);
-                    let chunk_end = match newline_pos {
-                        Some(pos) => pos.min(remaining),
-                        None => buf_len.min(remaining),
-                    };
-
-                    if chunk_end == 0 {
-                        self.pending_consume = 1;
-                        continue;
+                    // Emit the line and consume its line ending in the same step
+                    let (mut len, mut consume) = line_end(buf);
+                    if len == 0 {
+                        self.pending_consume = consume;
+                        continue; // empty line
+                    }
+                    if len > remaining {
+                        // Longer than the sequence: leave the rest for the next record
+                        len = remaining;
+                        consume = remaining;
                     }
 
-                    self.pending_consume = chunk_end;
-                    self.qual_len += chunk_end;
-                    let slice = unsafe { std::slice::from_raw_parts(buf_ptr, chunk_end) };
+                    self.pending_consume = consume;
+                    self.qual_len += len;
+                    let slice = unsafe { std::slice::from_raw_parts(buf_ptr, len) };
 
                     if self.qual_len >= self.seq_len {
                         self.state = State::Start;
@@ -345,6 +328,41 @@ mod tests {
             assert_eq!(&id, b"read1", "capacity {capacity}");
             assert_eq!(&seq, b"ACGT", "capacity {capacity}");
             assert_eq!(&qual, b"IIII", "capacity {capacity}");
+        }
+    }
+
+    #[test]
+    fn test_multiple_records_any_buffer_size() {
+        // Windows line endings
+        let data = b"@r1\r\nACGT\r\n+\r\nIIII\r\n@r2\r\nTTG\r\n+r2\r\nHHH\r\n";
+
+        // Every buffer size, so lines and line endings are split at every position
+        for capacity in 1..=data.len() {
+            let mut reader = FastqReader::with_capacity(capacity, Cursor::new(&data[..]));
+
+            // Record boundaries are marked with |
+            let mut ids = Vec::new();
+            let mut seqs = Vec::new();
+            let mut quals = Vec::new();
+
+            loop {
+                match reader.next_event() {
+                    Some(Ok(Event::NextRecord)) => {
+                        ids.push(b'|');
+                        seqs.push(b'|');
+                        quals.push(b'|');
+                    }
+                    Some(Ok(Event::IdChunk(chunk))) => ids.extend_from_slice(chunk),
+                    Some(Ok(Event::SeqChunk(chunk))) => seqs.extend_from_slice(chunk),
+                    Some(Ok(Event::QualChunk(chunk))) => quals.extend_from_slice(chunk),
+                    Some(Err(e)) => panic!("Error at capacity {capacity}: {e}"),
+                    None => break,
+                }
+            }
+
+            assert_eq!(&ids, b"r1|r2", "capacity {capacity}");
+            assert_eq!(&seqs, b"ACGT|TTG", "capacity {capacity}");
+            assert_eq!(&quals, b"IIII|HHH", "capacity {capacity}");
         }
     }
 }
