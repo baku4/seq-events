@@ -126,10 +126,12 @@ impl<R: Read> FastqReader<R> {
                     if buf[0] == b'+' {
                         if let Some(newline_pos) = memchr(b'\n', buf) {
                             self.pending_consume = newline_pos + 1;
+                            self.state = State::Quality;
                         } else {
+                            // Plus line continues in the next buffer
                             self.pending_consume = buf_len;
+                            self.state = State::Plus;
                         }
-                        self.state = State::Plus;
                         continue;
                     }
 
@@ -156,17 +158,13 @@ impl<R: Read> FastqReader<R> {
                 }
 
                 State::Plus => {
-                    if buf[0] == b'\n' {
-                        self.pending_consume = 1;
+                    // Skip the rest of the plus line
+                    if let Some(newline_pos) = memchr(b'\n', buf) {
+                        self.pending_consume = newline_pos + 1;
                         self.state = State::Quality;
-                        continue;
+                    } else {
+                        self.pending_consume = buf_len;
                     }
-                    if buf[0] == b'\r' {
-                        self.pending_consume = if buf_len > 1 && buf[1] == b'\n' { 2 } else { 1 };
-                        self.state = State::Quality;
-                        continue;
-                    }
-                    self.state = State::Quality;
                     continue;
                 }
 
@@ -278,5 +276,35 @@ mod tests {
         assert_eq!(&id, b"read1");
         assert_eq!(&seq, b"ACGTACGT");
         assert_eq!(&qual, b"IIIIIIII");
+    }
+
+    #[test]
+    fn test_plus_line_with_id_split_across_buffers() {
+        // The plus line repeats the read name, as in SRA files
+        let data = b"@read1\nACGTACGT\n+read1\nIIIIIIII\n";
+
+        // Every buffer size, so the plus line is split at every position
+        for capacity in 1..=data.len() {
+            let mut reader = FastqReader::with_capacity(capacity, Cursor::new(&data[..]));
+
+            let mut id = Vec::new();
+            let mut seq = Vec::new();
+            let mut qual = Vec::new();
+
+            loop {
+                match reader.next_event() {
+                    Some(Ok(Event::IdChunk(chunk))) => id.extend_from_slice(chunk),
+                    Some(Ok(Event::SeqChunk(chunk))) => seq.extend_from_slice(chunk),
+                    Some(Ok(Event::QualChunk(chunk))) => qual.extend_from_slice(chunk),
+                    Some(Ok(_)) => panic!("Unexpected event at capacity {capacity}"),
+                    Some(Err(e)) => panic!("Error at capacity {capacity}: {e}"),
+                    None => break,
+                }
+            }
+
+            assert_eq!(&id, b"read1", "capacity {capacity}");
+            assert_eq!(&seq, b"ACGTACGT", "capacity {capacity}");
+            assert_eq!(&qual, b"IIIIIIII", "capacity {capacity}");
+        }
     }
 }
