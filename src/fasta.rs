@@ -100,6 +100,16 @@ impl<R: Read> FastaReader<R> {
                         } else {
                             continue;
                         }
+                    } else if buf[buf_len - 1] == b'\r' {
+                        // Windows line ending split across buffers. End the header here;
+                        // the rest of the line ending is skipped as an empty line.
+                        self.state = State::Sequence;
+                        self.pending_consume = buf_len;
+                        if buf_len == 1 {
+                            continue;
+                        }
+                        let slice = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len - 1) };
+                        return Some(Ok(Event::IdChunk(slice)));
                     } else {
                         self.pending_consume = buf_len;
                         let slice = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len) };
@@ -199,5 +209,32 @@ mod tests {
 
         assert_eq!(&id, b"seq1");
         assert_eq!(&seq, b"ACGTACGTACGT");
+    }
+
+    #[test]
+    fn test_crlf_header_split_across_buffers() {
+        // Windows line endings
+        let data = b">seq1\r\nACGT\r\nTGCA\r\n";
+
+        // Every buffer size, so the line ending after the header is split at every position
+        for capacity in 1..=data.len() {
+            let mut reader = FastaReader::with_capacity(capacity, Cursor::new(&data[..]));
+
+            let mut id = Vec::new();
+            let mut seq = Vec::new();
+
+            loop {
+                match reader.next_event() {
+                    Some(Ok(Event::IdChunk(chunk))) => id.extend_from_slice(chunk),
+                    Some(Ok(Event::SeqChunk(chunk))) => seq.extend_from_slice(chunk),
+                    Some(Ok(_)) => panic!("Unexpected event at capacity {capacity}"),
+                    Some(Err(e)) => panic!("Error at capacity {capacity}: {e}"),
+                    None => break,
+                }
+            }
+
+            assert_eq!(&id, b"seq1", "capacity {capacity}");
+            assert_eq!(&seq, b"ACGTTGCA", "capacity {capacity}");
+        }
     }
 }
